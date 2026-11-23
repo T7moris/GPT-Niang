@@ -4,10 +4,33 @@ import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {normalizeLimits,freshness,readUsage,accountFingerprint} from '../runtime/usage.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {normalizeLimits,freshness,readUsage,accountFingerprint,resolveCodexExecutable} from '../runtime/usage.mjs';
 import {mergeUsageSnapshot} from '../runtime/refresh-queue.mjs';
 const w=(used=10,mins=300)=>({usedPercent:used,windowDurationMins:mins,resetsAt:2000000000});
 const individual=(overrides={})=>({limit:'4000',used:'2082.8820300102234',remainingPercent:48,resetsAt:2000000000,...overrides});
+test('resolves the current Windows Store CLI when the saved package path is gone',t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'gpt-niang-store-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const oldPackage=path.join(root,'WindowsApps','OpenAI.Codex_old');
+  const stale=path.join(oldPackage,'app','resources','codex.exe');
+  const current=path.join(root,'装有空格 new','app','resources','codex.exe');
+  fs.mkdirSync(path.dirname(current),{recursive:true});
+  fs.writeFileSync(current,'mock executable');
+  const options={env:{SystemRoot:root,PATH:''},platform:'win32'};
+  assert.equal(resolveCodexExecutable(stale,{...options,execute:(file,args,settings)=>{
+    assert.equal(path.basename(file),'powershell.exe');
+    assert.match(args.at(-1),/Get-AppxPackage -Name OpenAI\.Codex/);
+    assert.equal(settings.timeout,4000);
+    return {status:0,stdout:oldPackage+'\r\n'+path.join(root,'装有空格 new')+'\r\n'};
+  }}),current);
+  assert.equal(resolveCodexExecutable(stale,{...options,execute:()=>({status:1,stdout:''})}),stale);
+  assert.equal(resolveCodexExecutable(current,{...options,execute:()=>assert.fail('existing CLI needs no lookup')}),current);
+  const custom=path.join(root,'custom','codex.exe');
+  assert.equal(resolveCodexExecutable(custom,{...options,execute:()=>assert.fail('missing custom CLI needs no Store lookup')}),custom);
+});
 test('Business personal cap works without primary or secondary windows',()=>{
   const r=normalizeLimits({rateLimitsByLimitId:{codex:{planType:'business',primary:null,secondary:null,individualLimit:individual()}}},1000);
   assert.equal(r.ok,true);assert.equal(r.queryOk,true);assert.equal(r.plan,'business');
