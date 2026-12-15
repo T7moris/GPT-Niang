@@ -26,15 +26,15 @@ final class ThreadSpeedStore: ObservableObject {
         language = model.language
         guard process?.isRunning != true else { return }
         guard let node = model.findNode() else { error = model.text("請先安裝 Node.js 20+"); return }
-        start(executable: node, arguments: [model.resources.appendingPathComponent("Backend/runtime/thread-speed.mjs").path])
+        start(executable: node, arguments: [model.resources.appendingPathComponent("Backend/runtime/thread-speed.mjs").path], environment: model.backendEnvironment)
     }
-    func start(executable: URL, arguments: [String]) {
+    func start(executable: URL, arguments: [String], environment: [String: String]? = nil) {
         guard process?.isRunning != true else { return }
         rows = []; error = nil
         generation += 1
         let current = generation
         let task = Process(), output = Pipe(), input = Pipe()
-        task.executableURL = executable
+        task.executableURL = executable; task.environment = environment
         task.arguments = arguments
         task.standardOutput = output; task.standardError = FileHandle.nullDevice; task.standardInput = input
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in

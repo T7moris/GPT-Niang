@@ -19,9 +19,10 @@ enum UpdaterMain {
         }
         throw UpdateFailure("新版仍在執行，恢復檔案已保留。")
     }
-    @MainActor static func launch(_ app: URL, data: URL) async throws -> Int32 {
+    @MainActor static func launch(_ app: URL, data: URL, extra: [String] = [], activate: Bool = true) async throws -> Int32 {
         let configuration = NSWorkspace.OpenConfiguration()
-        configuration.arguments = ["--data-dir", data.path]; configuration.createsNewApplicationInstance = true
+        configuration.activates = activate
+        configuration.arguments = ["--data-dir", data.path] + extra; configuration.createsNewApplicationInstance = true
         return try await withCheckedThrowingContinuation { continuation in
             NSWorkspace.shared.openApplication(at: app, configuration: configuration) { running, error in
                 if let error { continuation.resume(throwing: error) }
@@ -33,6 +34,24 @@ enum UpdaterMain {
     static func main() async {
         let arguments = CommandLine.arguments
         do {
+            if [4, 5].contains(arguments.count), arguments[1] == "--restart" {
+                guard let pid = Int32(arguments[2]), pid > 1, arguments[3].hasPrefix("/") else { return }
+                let app = URL(fileURLWithPath: arguments[0]).resolvingSymlinksInPath()
+                    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                guard app.pathExtension == "app", Bundle(url: app)?.bundleIdentifier == "io.github.t7moris.GPTNiangMac" else { return }
+                let data = URL(fileURLWithPath: arguments[3], isDirectory: true)
+                for _ in 0..<200 {
+                    if kill(pid, 0) != 0 && errno == ESRCH { break }
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+                guard kill(pid, 0) != 0, errno == ESRCH else { return }
+                var extra = arguments.count == 5 ? ["--diagnostics", arguments[4]] : []
+                if let home = ProcessInfo.processInfo.environment["CODEX_HOME"], home.hasPrefix("/") {
+                    extra += ["--codex-home", home]
+                }
+                _ = try await launch(app, data: data, extra: extra, activate: false)
+                return
+            }
             if arguments.count >= 4, arguments[1] == "--validate-bundle" {
                 try NativeArchive.validate(URL(fileURLWithPath: arguments[2]), version: arguments[3], universal: arguments.contains("--universal")); return
             }
@@ -46,10 +65,10 @@ enum UpdaterMain {
             try store.validate(journal); journal.helperPID = getpid(); try store.save(journal)
             let parentPID = journal.parentPID
             for _ in 0..<300 {
-                if !(await belongs(parentPID, to: store.app)) { break }
+                if !belongs(parentPID, to: store.app) { break }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
-            if await belongs(parentPID, to: store.app) { throw UpdateFailure("目前掛件未退出，原版已保留。") }
+            if belongs(parentPID, to: store.app) { throw UpdateFailure("目前掛件未退出，原版已保留。") }
             do {
                 if arguments[1] == "--recover" {
                     try NativeInstaller.restore(store, journal: &journal)

@@ -65,6 +65,7 @@ final class NativeUpdater: ObservableObject {
         }
     }
     func stop() { ticker?.invalidate(); ticker = nil; operation?.cancel() }
+    var checkOnly: Bool { currentVersion.contains("-local.") }
     private func sourceCheckout() -> Bool {
         var directory = app
         while directory.path != "/" {
@@ -87,6 +88,24 @@ final class NativeUpdater: ObservableObject {
     }
     func check(manual: Bool) {
         guard !busy else { return }
+        if checkOnly {
+            // A stable Mac package would drop this installation's local changes.
+            if !manual && (!automatic || Date().timeIntervalSince1970 < schedule.nextCheck) { return }
+            schedule.nextCheck = Date().timeIntervalSince1970 + UpdatePolicy.day
+            try? UpdateFiles.write(schedule, to: data.appendingPathComponent("mac-update-schedule.json"))
+            busy = true; setStatus("正在檢查正式版…")
+            operation = Task {
+                defer { busy = false }
+                do {
+                    let bytes = try await NativeDownload.bytes(from: UpdatePolicy.api, limit: 1024 * 1024)
+                    let release = try JSONDecoder().decode(OfficialRelease.self, from: bytes)
+                    guard !release.draft, !release.prerelease, let version = StableVersion(release.tag_name)
+                    else { setStatus("无法确认最新正式版。"); return }
+                    setStatus("最新官方正式版为 %@，已保留本地定制版。", version.value)
+                } catch { setStatus("检查失败，请稍后重试。") }
+            }
+            return
+        }
         guard !sourceCheckout() else { setStatus("源碼版本請使用 Git 更新。"); return }
         guard !app.path.contains("/AppTranslocation/"), FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path) else {
             setStatus("請先將 GPT 娘移到可寫入的應用程式目錄。"); return

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 import GPTNiangCore
@@ -14,8 +15,9 @@ final class WidgetAudio: ObservableObject {
     private let enabled: () -> Bool
     private let volume: () -> Double
     let text: (String) -> String
-    private var players: [AudioSlot: NSSound] = [:]
-    private var preview: NSSound?
+    private var players: [AudioSlot: AVAudioPlayer] = [:]
+    private var active: AVAudioPlayer?
+    private var tails: [AVAudioPlayer] = []
     private var pressing = false
     private var pressedAt = Date.distantPast
     private var releaseWork: DispatchWorkItem?
@@ -38,11 +40,11 @@ final class WidgetAudio: ObservableObject {
         guard let entry = current[slot] else { return nil }
         return data.appendingPathComponent("sounds").appendingPathComponent(entry.file)
     }
-    private func prepare(_ prefs: AudioPreferences) throws -> ([AudioSlot: NSSound], [AudioSlot: String]) {
-        var loaded: [AudioSlot: NSSound] = [:], failed: [AudioSlot: String] = [:]
+    private func prepare(_ prefs: AudioPreferences) throws -> ([AudioSlot: AVAudioPlayer], [AudioSlot: String]) {
+        var loaded: [AudioSlot: AVAudioPlayer] = [:], failed: [AudioSlot: String] = [:]
         for slot in AudioSlot.allCases {
             guard let file = source(slot, prefs: prefs) else { continue }
-            if let sound = NSSound(contentsOf: file, byReference: false), sound.duration.isFinite,
+            if let sound = try? AVAudioPlayer(data: Data(contentsOf: file)), sound.duration.isFinite,
                sound.duration > 0, sound.duration <= 5 { loaded[slot] = sound }
             else if prefs.mode == .builtin { throw CocoaError(.fileReadCorruptFile) }
             else { failed[slot] = text("文件不可用，请重新选择。") }
@@ -56,20 +58,46 @@ final class WidgetAudio: ObservableObject {
         try bytes.write(to: config, options: .atomic)
         stop(); preferences = next; players = loaded.0; errors = loaded.1
     }
-    func stop() {
+    private func interrupt(immediate: Bool) {
         playbackGeneration += 1
         releaseWork?.cancel(); releaseWork = nil; pressing = false
-        for sound in players.values { sound.stop() }; preview?.stop(); preview = nil
+        defer { active = nil }
+        if immediate {
+            active?.stop()
+            tails.forEach { $0.stop() }
+            tails.removeAll()
+        } else if let sound = active, sound.isPlaying {
+            // Keep the previous voice alive just long enough for its gain ramp.
+            sound.setVolume(0, fadeDuration: 0.008)
+            tails.append(sound)
+            if tails.count > 2 { tails.removeFirst().stop() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.024) { [weak self, weak sound] in
+                guard let self, let sound, let index = self.tails.firstIndex(where: { $0 === sound }) else { return }
+                self.tails.remove(at: index).stop()
+            }
+        }
     }
+    func stop() { interrupt(immediate: true) }
     func updateVolume() {
         if !enabled() || volume() <= 0 { stop(); return }
-        for sound in players.values { sound.volume = Float(volume()) }; preview?.volume = Float(volume())
+        active?.volume = Float(volume())
+    }
+    private func startVoice(_ slot: AudioSlot) {
+        guard var sound = players[slot] else { return }
+        // Reuse the decoded clip unless its previous playback is fading.
+        if tails.contains(where: { $0 === sound }) {
+            guard let bytes = sound.data, let next = try? AVAudioPlayer(data: bytes) else { return }
+            sound = next; players[slot] = next
+        }
+        sound.currentTime = 0; sound.volume = Float(volume())
+        if sound.play() { active = sound }
     }
     func play(_ name: String) {
         guard let slot = AudioSlot(rawValue: name) else { return }
         if slot == .press {
-            stop(); guard enabled(), volume() > 0, !players.isEmpty else { return }
-            pressing = true; pressedAt = Date(); players[.press]?.volume = Float(volume()); players[.press]?.play()
+            guard enabled(), volume() > 0, !players.isEmpty else { stop(); return }
+            interrupt(immediate: false)
+            pressing = true; pressedAt = Date(); startVoice(.press)
         } else {
             guard pressing else { return }; pressing = false
             guard enabled(), volume() > 0, players[.release] != nil else { return }
@@ -78,8 +106,8 @@ final class WidgetAudio: ObservableObject {
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor in
                     guard let self, self.playbackGeneration == generation, self.enabled(), self.volume() > 0 else { return }
-                    self.players[.press]?.stop(); self.players[.release]?.stop()
-                    self.players[.release]?.volume = Float(self.volume()); self.players[.release]?.play()
+                    self.interrupt(immediate: false)
+                    self.startVoice(.release)
                 }
             }
             releaseWork = work
@@ -163,10 +191,10 @@ final class WidgetAudio: ObservableObject {
                 guard let slot else { return }; var next = preferences; next.mode = .custom; next[slot] = nil; try apply(next)
             case "preview":
                 guard let slot, let file = source(slot, custom: true), enabled(), volume() > 0 else { return }
-                guard let sound = NSSound(contentsOf: file, byReference: false), sound.duration.isFinite, sound.duration > 0, sound.duration <= 5 else {
+                guard let sound = try? AVAudioPlayer(data: Data(contentsOf: file)), sound.duration.isFinite, sound.duration > 0, sound.duration <= 5 else {
                     throw AudioImportFailure(text("文件不可用，请重新选择。"))
                 }
-                stop(); preview = sound; sound.volume = Float(volume()); sound.play()
+                stop(); active = sound; sound.volume = Float(volume()); sound.play()
             case "import":
                 guard let slot else { return }
                 let panel = NSOpenPanel(); panel.allowedContentTypes = [.wav]; panel.allowsMultipleSelection = false; panel.canChooseDirectories = false

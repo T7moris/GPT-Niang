@@ -1,5 +1,30 @@
 # GPT-Niang（GPT 娘）macOS
 
+## Apple Silicon 本地定制版 1.4.0-local.6
+
+基于 [1.3.6](https://github.com/T7moris/GPT-Niang/releases/tag/v1.3.6) 与 [Windows JavaScript Beta 4](https://github.com/T7moris/GPT-Niang/blob/41e324e9f2a8fbd7a8a4348e5fff7275cbe267b6/windows-js/README.md)。保留本地分支的多屏跟随、台前调度、全屏切换、角色图库、独立缩放、定时语录和音乐律动。下方英文文档介绍官方稳定版，两者功能范围不同。
+
+- 右键角色打开「用量与记账…」。可查看对话累计、最近一轮、今日和账本累计。自动跟随最近有日志活动的对话，未必是当前窗口所选对话。服务商筛选也适用于今日和累计账本。对话只统计自身，账本计入子代理，去除重复历史。
+- 「计价规则」按每百万 tokens 自填人民币或美元单价。留空的缓存单价沿用输入价。未定价部分只统计用量。金额是估算，订阅额度仍从原气泡查看。
+- 在设置中选择连续换语录、10 秒到 24 小时的间隔或菜单外观。开启「回答结束提醒」后，点击提醒气泡可返回 Codex。重启前请保存语录和单价草稿。
+- 用户资料在 ~/Library/Application Support/GPTNiangUsage。用量面板仅在打开时读取本地日志，增量写入 usage-ledger.sqlite，单价保存在 usage-preferences.json。不同来源目录分开统计。切换目录不改变 Codex 登录。
+- 安装包内置 Node.js 24 的 arm64 版本及许可证。开机启动、窗口、音频、进程管理和重启使用 macOS 原生机制。定制版只查询最新正式版本号，避免升级覆盖本地改动。
+
+从仓库根目录构建。需要 Apple Silicon、Swift 工具链和构建用 Node.js，首次打包下载官方 Node.js 并验证 SHA-256。
+
+```bash
+export GPT_NIANG_BUILD_CONFIGURATION=release GPT_NIANG_PARITY_BUILD=1
+export GPT_NIANG_NODE_CACHE="$HOME/Library/Caches/GPTNiangNode"
+bash script/build_and_run.sh --build-only
+export GPT_NIANG_NODE="$PWD/dist/GPTNiangMac.app/Contents/Helpers/node"
+bash script/test_macos_backend.sh
+bash script/test_macos_usage.sh macos/.build/out/Products/Release dist/GPTNiangMac.app
+```
+
+macos/Backend 的运行时和账本来自上方 Beta 4 的 windows-js/runtime 与 windows-js/src。组装时覆盖同名稳定版模块，加入原生面板的本地通信、增量读取和选择保护。不会改变 Windows 安装包。
+
+## Official macOS release
+
 Current release: **1.3.6**. The macOS package is built by the same CI release workflow as the Windows package. Version 1.3.6 fixes recovery deadlines and adds the bounded direct quota fallback; the feature scope below is unchanged. Platform differences in 1.3.6: Windows-only music rhythm, character gallery, auto quotes and independent character/bubble scaling; macOS-only chat-speed panel and interface language; WAV click-sound import and completion reminders are on both platforms. Chinese installation and platform comparison: [project README](../README.md#macos-安装).
 
 Code contributions, reviews, bug reproductions and feature suggestions are credited with their PR/Issue links in the [complete contributor acknowledgements](../README.md#致谢与许可).
@@ -165,3 +190,58 @@ No Windows updater or PowerShell is shipped in the Mac app. Node.js 20+ remains 
 Windows defines shared interaction behavior. Every left click, including double and rapid clicks, performs the normal quota/quote action and press/rebound feedback. Right-click opens an AppKit menu; the hover button and menu bar provide native settings. The scale range is 60–250% with 80/100/140% presets. Desktop mode supports cross-screen dragging, a remembered topmost switch (off by default), and a separately saved position. Returning to host mode immediately returns to the normal window level. Refresh does not open the bubble. Weighted quotes round-trip and custom quotes are backed up before reset.
 
 Business `individualLimit` windows with null minutes decode alongside timed windows. Two compact rows show the personal limit and shortest time window, while hover details retain all valid windows. Interface language follows the system or an explicit Simplified/Traditional choice; authored quotes and backend data remain untouched. UI, menus, drag capture and updates remain native SwiftUI/AppKit implementations.
+## Companion features in source (not yet released)
+
+Source builds add the character gallery, independent sizes, automatic quotes and
+music-reactive mode from Windows v1.3.5. These additions are not included in the
+published macOS v1.3.5 archive. They retain the current window-following, viewport
+clipping, audio customization, completion reminders and worker/update lifecycle.
+
+- **Character gallery:** import PNG/JPEG/BMP/GIF (first frame), select a character,
+  remove it, or undo removal. Imports become owned PNG copies in
+  `characters/`; removing a character retains the copy for undo across restarts.
+  The default dragon cannot be removed. Transparent pixels and aspect ratio are
+  preserved. Input limits match Windows: 20 MB, 4096 pixels per dimension,
+  16 million pixels, normalized to at most 2048 pixels per dimension.
+- **Independent sizes:** character and bubble each support 60–250%. Existing
+  `scale` preferences initialize both sizes so upgrades retain the old appearance.
+  The presets adjust both together; fitting a small host window does not overwrite
+  the requested sizes. Following uses the complete host geometry, never the
+  portion remaining on a physical display. Transparent character regions do not
+  intercept clicks.
+- **Automatic quotes:** off by default, with 1/5/15-minute intervals. A full quiet
+  interval starts after the widget becomes visible and idle. Existing bubbles,
+  interaction, refresh, menus, and settings pause the schedule. Sleep and clock
+  discontinuities reset it. Quotes use the existing pool and five-second lifetime,
+  without activating the app or requesting quota data.
+
+`script/test_companion_features.sh <release-products> <new-scratch-directory>`
+runs the feature checks without XCTest. Set `GPT_NIANG_SDK` to the desired macOS
+SDK. The same assertions are also included in `GPTNiangMacTests`.
+
+### Music-reactive mode
+
+Enable **音乐律动** in the native menu or settings, allow macOS system audio
+recording when prompted, play music and close settings. It is off at launch and
+requires macOS 14.2 or newer; the other companion features still support macOS 13.
+Source compilation of the optional bundle-ID exclusion uses the macOS 26 SDK or
+newer. Core Audio uses a private, unmuted global tap and excludes the companion;
+it does not use the microphone, change the output device, save or upload audio.
+Unlike Windows' preferred-player capture, it analyzes the system playback mix.
+
+The beat detector and motion are Swift ports of upstream v1.3.5
+`music-audio.cs` and `music-visual.cs`: bass/drum onset tracking, tempo lock,
+beat compression/rebound, two landing bounces and drag/throw motion. The artwork
+adds speakers, glasses on the built-in dragon, light beams and a mirror ball.
+**舞台灯光与镜面球** can be disabled separately while retaining character motion.
+The stage ignores mouse input and follows the same validated host visibility.
+Menus, settings and visible bubbles pause movement; disabling the mode restores
+the ordinary position. Sleep, output-device changes and capture failures release
+or recreate the tap. Reduced Motion suppresses movement.
+
+`script/test_music.sh <release-products> <new-scratch-directory>` runs detector,
+motion, PCM, capture-lifecycle and host-placement checks without audio permission.
+These checks are also in XCTest. The original feature build was manually verified
+on Apple Silicon/macOS 27 with system playback, Stage Manager, fullscreen Spaces
+and multiple displays; older systems, Intel and other output devices still need
+real-device verification.

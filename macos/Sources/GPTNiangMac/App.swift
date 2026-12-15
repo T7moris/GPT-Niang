@@ -5,6 +5,10 @@ import GPTNiangCore
 import Darwin
 import os
 
+private final class WidgetHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @main
 struct GPTNiangEntry {
     @MainActor static func main() {
@@ -25,7 +29,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var languageSubscription: AnyCancellable?
     private var trackingMenus = 0
     private var panel: WidgetPanel!
+    private var musicStage: NSPanel?
+    private var musicStageNeedsOrder = true
+    private var musicStageFollowing = true
     private var settingsWindow: NSWindow?
+    private var usageWindow: NSWindow?
+    private let usageStore = UsageStore()
+    private var themeSubscription: AnyCancellable?
+    private var restarting = false
     private var speedWindow: NSWindow?
     private let speedStore = ThreadSpeedStore()
     private var statusItem: NSStatusItem?
@@ -76,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updater = NativeUpdater(data: dataDirectory, idle: { [weak self] in
             guard let self else { return false }
             return self.dragOrigin == nil && self.trackingMenus == 0 && self.settingsWindow?.isVisible != true &&
-                self.speedWindow?.isVisible != true && self.model.updateIdle
+                self.speedWindow?.isVisible != true && self.usageWindow?.isVisible != true && !self.restarting && self.model.updateIdle
         }, workerReady: { [weak self] version in
             self?.model.workerHealthy(version: version) == true
         }, terminate: { NSApp.terminate(nil) })
@@ -90,11 +101,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.collectionBehavior = WindowFollowPolicy.collectionBehavior
         panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
-        panel.install(NSHostingView(rootView: WidgetView(model: model, onDrag: { [weak self] in self?.drag($0) }, onSettings: { [weak self] in self?.showSettings() }, onContextMenu: { [weak self] event, view in self?.showContextMenu(event, view: view) })))
+        panel.install(WidgetHostingView(rootView: WidgetView(model: model, onDrag: { [weak self] in self?.drag($0) }, onSettings: { [weak self] in self?.showSettings() }, onContextMenu: { [weak self] event, view in self?.showContextMenu(event, view: view) })))
         completion = CompletionNotificationController(model: model, panel: panel)
         buildMenu()
         languageSubscription = model.$language.dropFirst().sink { [weak self] _ in
             Task { @MainActor in self?.buildMenu(); self?.localizeWindowTitles() }
+        }
+        model.onReturnToCodex = { CompanionActions.returnToCodex() }
+        model.onUsage = { [weak self] in self?.showUsage() }
+        model.onSpeed = { [weak self] in self?.showSpeed() }
+        model.onRestart = { [weak self] in self?.restartWidget() }
+        themeSubscription = model.$panelTheme.sink { theme in
+            let name: NSAppearance.Name? = theme == "dark" ? .darkAqua : (theme == "light" ? .aqua : nil)
+            NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
         }
         model.start()
         observeWorkspace()
@@ -106,14 +125,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         RunLoop.main.add(followTimer, forMode: .common)
         timer = followTimer
         if args.contains("--speed") { showSpeed() }
+        if args.contains("--usage") { showUsage() }
+        if args.contains("--settings") { showSettings() }
         updater.start()
         logger.info("macOS widget launched")
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !restarting, let model else { return .terminateNow }
+        if usageStore.saving || model.audio.busy || model.importingCharacter { NSSound.beep(); return .terminateCancel }
+        guard usageStore.edited || model.hasPendingQuoteEdits else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = model.text("放弃未保存的语录或计价规则并退出？")
+        alert.addButton(withTitle: model.text("继续编辑"))
+        alert.addButton(withTitle: model.text("放弃修改并退出"))
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
     func applicationWillTerminate(_ notification: Notification) {
         if let focusMouseMonitor { NSEvent.removeMonitor(focusMouseMonitor) }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
-        timer?.invalidate(); completion?.stop(); updater?.stop(); model?.stop(); speedStore.stop()
+        timer?.invalidate(); completion?.stop(); updater?.stop(); model?.stop(); speedStore.stop(); usageStore.stop()
         if lockDescriptor >= 0 { Darwin.close(lockDescriptor) }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -123,34 +154,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             model.audio.updateNativeItem(item)
             if item.action == #selector(toggleCompletion) { item.state = model.completionEnabled ? .on : .off }
             if item.action == #selector(showQuota) { item.title = model.text(model.bubble && model.message == nil ? "收起气泡" : "查看額度") }
+            if item.action == #selector(toggleMusic) { item.state = model.music.enabled ? .on : .off }
         }
     }
     func menuDidClose(_ menu: NSMenu) { trackingMenus = max(0, trackingMenus - 1) }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === usageWindow else { return true }
+        if usageStore.saving { NSSound.beep(); return false }
+        if usageStore.edited {
+            let alert = NSAlert()
+            alert.messageText = model.text("放弃未保存的计价规则？")
+            alert.addButton(withTitle: model.text("继续编辑"))
+            alert.addButton(withTitle: model.text("放弃修改"))
+            return alert.runModal() == .alertSecondButtonReturn
+        }
+        return true
+    }
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow {
             if window === speedWindow { speedStore.stop() }
-            if window === settingsWindow || window === speedWindow { NSApp.setActivationPolicy(.accessory) }
+            if window === usageWindow { usageStore.stop() }
+            let panels = [settingsWindow, speedWindow, usageWindow].compactMap { $0 }
+            if !panels.contains(where: { $0 !== window && $0.isVisible }) { NSApp.setActivationPolicy(.accessory) }
         }
     }
     private func localizeWindowTitles() {
         panel?.title = model.text("GPT 娘額度掛件")
         settingsWindow?.title = model.text("GPT 娘設定")
         speedWindow?.title = model.text("GPT 娘 · 聊天速度")
+        usageWindow?.title = model.text("GPT 娘 · 用量与记账")
     }
     private func buildMenu() {
         if statusItem == nil { statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength) }
         statusItem?.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: model.text("GPT 娘"))
         let menu = NSMenu(); menu.delegate = self
-        for (title, selector) in [(model.text("GPT 娘 · Codex 額度"), #selector(showQuota)), (model.text("刷新額度"), #selector(refresh)), (model.text("來一句語錄"), #selector(quote)), (model.text("聊天速度…"), #selector(showSpeed))] {
+        for (title, selector) in [(model.text("GPT 娘 · Codex 額度"), #selector(showQuota)), (model.text("刷新額度"), #selector(refresh)), (model.text("來一句語錄"), #selector(quote)), (model.text("聊天速度…"), #selector(showSpeed)), (model.text("用量与记账…"), #selector(showUsage))] {
             let item = NSMenuItem(title: model.text(title), action: selector, keyEquivalent: ""); item.target = self; menu.addItem(item)
         }
         menu.addItem(.separator())
         let reminder = NSMenuItem(title: model.text("回答结束提醒"), action: #selector(toggleCompletion), keyEquivalent: ""); reminder.target = self; menu.addItem(reminder)
         let audio = NSMenuItem(title: model.text("声音与点击"), action: nil, keyEquivalent: "")
         audio.submenu = model.audio.nativeMenu(target: self, action: #selector(audioAction(_:)), delegate: self); menu.addItem(audio)
+        let music = NSMenuItem(title: model.text("音乐律动"),action: #selector(toggleMusic),keyEquivalent: "")
+        music.target = self; menu.addItem(music)
         let settings = NSMenuItem(title: model.text("設定…"), action: #selector(showSettings), keyEquivalent: ","); settings.target = self; menu.addItem(settings)
         let update = NSMenuItem(title: model.text("檢查更新…"), action: #selector(checkUpdate), keyEquivalent: ""); update.target = self; menu.addItem(update)
+        menu.addItem(.separator())
+        let restart = NSMenuItem(title: model.text("重启 GPT 娘"), action: #selector(restartWidget), keyEquivalent: "")
+        restart.target = self; menu.addItem(restart)
         let quit = NSMenuItem(title: model.text("退出 GPT 娘"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); menu.addItem(quit)
+        let icons: [Selector: String] = [
+            #selector(showQuota): "chart.pie", #selector(refresh): "arrow.clockwise",
+            #selector(quote): "quote.bubble", #selector(showSpeed): "speedometer",
+            #selector(showUsage): "chart.bar.xaxis", #selector(toggleCompletion): "bell",
+            #selector(toggleMusic): "music.note", #selector(showSettings): "gearshape",
+            #selector(checkUpdate): "arrow.down.circle", #selector(restartWidget): "arrow.triangle.2.circlepath",
+            #selector(NSApplication.terminate(_:)): "power"
+        ]
+        for item in menu.items where !item.isSeparatorItem {
+            let symbol = item.action.flatMap { icons[$0] } ?? "speaker.wave.2"
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        }
         statusItem?.menu = menu
         let main = NSMenu()
         let appMenu = NSMenuItem()
@@ -182,16 +246,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func showQuota() { model.toggleQuota(); updateWindow() }
     @objc private func refresh() { model.refresh() }
     @objc private func quote() { model.showQuote() }
+    @objc private func toggleMusic() { model.music.setEnabled(!model.music.enabled) }
     @objc private func checkUpdate() { showSettings(); updater.check(manual: true) }
     @objc private func showSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 620), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 700), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = model.text("GPT 娘設定"); window.isReleasedWhenClosed = false; window.delegate = self
             window.contentView = NSHostingView(rootView: SettingsView(model: model, updater: updater))
             window.center(); settingsWindow = window
         }
         NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+    @objc private func showUsage() {
+        if usageWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 642),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            window.title = model.text("GPT 娘 · 用量与记账")
+            window.contentMinSize = CGSize(width: 720, height: 550)
+            window.isReleasedWhenClosed = false; window.delegate = self
+            window.contentView = NSHostingView(rootView: UsageView(store: usageStore, model: model))
+            window.center(); usageWindow = window
+        }
+        usageStore.start(model)
+        NSApp.setActivationPolicy(.regular); NSApp.activate(ignoringOtherApps: true)
+        usageWindow?.makeKeyAndOrderFront(nil)
+    }
+    @objc private func restartWidget() {
+        guard !restarting else { return }
+        func warn(_ message: String) {
+            let alert = NSAlert(); alert.messageText = model.text(message)
+            alert.addButton(withTitle: model.text("确定")); alert.runModal()
+        }
+        guard !updater.busy, !model.audio.busy, !model.importingCharacter, !usageStore.saving, !model.interactionActive else {
+            warn("正在更新或保存，请稍后重启。"); return
+        }
+        guard !usageStore.edited && !model.hasPendingQuoteEdits else {
+            warn("请先保存或撤销正在编辑的语录和计价规则。"); return
+        }
+        guard model.savePreferences() else { warn("偏好设置未能保存，请检查数据目录。"); return }
+        restarting = true
+        do { try CompanionActions.restart(model: model, diagnostics: diagnosticsURL); NSApp.terminate(nil) }
+        catch { restarting = false; warn("未能启动重启助手，请重新打开 GPT 娘。") }
     }
     @objc private func showSpeed() {
         if speedWindow == nil {
@@ -230,6 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             "com.apple.WindowManager" as CFString) as? Bool) ?? false
     }
     private func hideFollowingPanel() {
+        musicStage?.orderOut(nil)
         needsHostOrder = true; forceHostDiscovery = true
         // A host hide/quit event must not cut short an active background notice.
         // Its controller retains the existing deadline and restores the layer;
@@ -327,15 +424,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         selectedHostNumber = nil
         return nil
     }
+    private func placeReminder() {
+        let frame = panel.placementFrame
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main else { return }
+        let area = screen.visibleFrame
+        let size = model.fitLayout(in: area.size)
+        let target = WidgetPlacement.desktopFrame(area: area, size: size, origin: frame.origin)
+        _ = panel.place(target, clippedTo: nil)
+    }
+
     private func updateWindow() {
         guard model != nil, panel != nil else { return }
         if completion.temporaryTopmost {
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex"
-            let busy = trackingMenus > 0 || dragOrigin != nil || model.interactionActive || model.audio.busy || settingsWindow?.isVisible == true || speedWindow?.isVisible == true || (model.bubble && !model.isCompletionMessage)
+            let busy = trackingMenus > 0 || dragOrigin != nil || model.interactionActive || model.audio.busy || settingsWindow?.isVisible == true || speedWindow?.isVisible == true || usageWindow?.isVisible == true || (model.bubble && !model.isCompletionMessage)
             completion.tick(codexFrontmost: front, busy: busy)
             if completion.temporaryTopmost {
                 // Show the whole existing canvas for the temporary reminder.
-                _ = panel.place(panel.placementFrame, clippedTo: nil)
+                placeReminder()
                 if cadence.presence(now: ProcessInfo.processInfo.systemUptime, visible: true) { model.writePresence(visible: true) }
                 return
             }
@@ -348,7 +457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             forceHostDiscovery = true; needsHostOrder = true
         }
         previousFollow = model.followCodex
-        var size = CGSize(width: 378 * model.scale, height: 378 * model.scale)
+        var size = model.requestedLayout.size
         let now = ProcessInfo.processInfo.systemUptime
         let codexFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.openai.codex"
         let host = model.followCodex ? codexWindow(now: now, frontmost: codexFrontmost) : nil
@@ -359,13 +468,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if panel.level != level { panel.level = level; needsHostOrder = true }
             if let (rect, number) = host {
                 hostRect = rect
+                size = model.fitLayout(in: rect.size)
                 let desired: CGRect? = dragOrigin == nil
-                    ? WidgetPlacement.followFrame(host: rect, size: size, x: model.x, y: model.y)
+                    ? WidgetPlacement.followFrame(host: rect, size: size, x: model.x, y: model.y).map { musicFrame($0,area: rect,now: now) }
                     : panel.placementFrame
                 if let desired, panel.place(desired, clippedTo: rect) {
-                    if model.displayScale != model.scale { model.displayScale = model.scale }
                     if dragOrigin == nil && (!panel.isVisible || !panel.isOnActiveSpace || needsHostOrder || lastHostNumber != number || (codexFrontmost && !wasCodexFrontmost)) {
                         panel.order(.above, relativeTo: number)
+                        musicStageNeedsOrder = true
                         needsHostOrder = false
                     }
                     visible = panel.isVisible && panel.isOnActiveSpace
@@ -377,6 +487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 // Never carry a stale panel into the next Stage Manager set or
                 // Space. The former 0.75s grace period caused traveling flashes.
                 if panel.isVisible { panel.orderOut(nil) }
+                musicStage?.orderOut(nil)
                 lastHostNumber = nil; hostRect = nil; needsHostOrder = true
                 let note = model.text("未找到可見的 Codex 主視窗。你仍可關閉跟隨，在桌面顯示掛件。")
                 if model.trackingNote != note { model.trackingNote = note }
@@ -390,26 +501,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 hypot($0.frame.midX-point.x, $0.frame.midY-point.y) < hypot($1.frame.midX-point.x, $1.frame.midY-point.y)
             } ?? NSScreen.main!
             let area = screen.visibleFrame
-            let fitted = min(model.scale, area.width / 378, area.height / 378)
-            if abs(model.displayScale - fitted) > 0.001 { model.displayScale = fitted }
-            size = CGSize(width: 378 * fitted, height: 378 * fitted)
+            size = model.fitLayout(in: area.size)
             if dragOrigin == nil {
                 model.migrateDesktopPosition(area: area, size: size)
                 let defaultFrame = WidgetPlacement.frame(host: area, visibleScreen: area, size: size, x: 1, y: 0)
-                let frame = WidgetPlacement.desktopFrame(area: area, size: size,
+                let normal = WidgetPlacement.desktopFrame(area: area, size: size,
                     origin: CGPoint(x: model.desktopLeft ?? defaultFrame.minX, y: model.desktopBottom ?? defaultFrame.minY))
+                let frame = musicFrame(normal,area: area,now: now)
                 _ = panel.place(frame, clippedTo: nil)
             }
-            if !panel.isVisible || levelChanged { panel.orderFrontRegardless() }; visible = true; hostRect = area
+            if !panel.isVisible || levelChanged { panel.orderFrontRegardless(); musicStageNeedsOrder = true }; visible = true; hostRect = area
         }
         if let area = hostRect {
             let left = panel.placementFrame.midX < area.midX
             if model.facingLeft != left { model.facingLeft = left }
         }
-        let completionBusy = trackingMenus > 0 || dragOrigin != nil || model.interactionActive || model.audio.busy || settingsWindow?.isVisible == true || speedWindow?.isVisible == true || (model.bubble && !model.isCompletionMessage)
+        let completionBusy = trackingMenus > 0 || dragOrigin != nil || model.interactionActive || model.audio.busy || settingsWindow?.isVisible == true || speedWindow?.isVisible == true || usageWindow?.isVisible == true || (model.bubble && !model.isCompletionMessage)
         completion.tick(codexFrontmost: codexFrontmost, busy: completionBusy)
-        if completion.temporaryTopmost { _ = panel.place(panel.placementFrame, clippedTo: nil) }
+        if completion.temporaryTopmost { placeReminder() }
         wasCodexFrontmost = codexFrontmost
+        model.presentationVisible = visible
+        model.automaticQuoteBlocked = settingsWindow?.isVisible == true || speedWindow?.isVisible == true || usageWindow?.isVisible == true || trackingMenus > 0
+        if !visible { model.music.pause(now: now) }
+        updateMusicStage(visible: visible)
         if cadence.presence(now: now, visible: visible) { model.writePresence(visible: visible) }
         if let diagnosticsURL, cadence.diagnostics(now: now) {
             let values: [String: Any] = ["visible": panel.isVisible, "followCodex": model.followCodex, "hostFound": host != nil,
@@ -420,11 +534,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 "hostWindow": host?.1 ?? 0, "frame": NSStringFromRect(panel.frame), "placementFrame": NSStringFromRect(panel.placementFrame), "quotaOK": model.snapshot.ok,
                 "queryOK": model.snapshot.queryOk ?? false, "quotaWindowCount": model.snapshot.windows.count,
                 "hasMessage": model.message != nil, "bubbleVisible": model.bubble, "scale": model.scale,
+                "bubbleScale": model.bubbleScale, "displayBubbleScale": model.displayBubbleScale,
+                "characterId": model.selectedCharacterID, "characterCount": model.characters.count,
+                "autoQuoteEnabled": model.autoQuoteEnabled, "autoQuoteIntervalSeconds": model.autoQuoteIntervalSeconds,
+                "musicEnabled": model.music.enabled, "musicRunning": model.music.running, "musicBPM": model.music.bpm,
+                "musicLevel": model.music.audio.audio.level, "musicOnsets": model.music.audio.audio.onsets,
+                "musicStageVisible": musicStage?.isVisible ?? false,
+                "usageVisible": usageWindow?.isVisible ?? false, "usageReady": usageStore.snapshot != nil,
+                "usageRows": usageStore.snapshot?.threads.count ?? 0, "usageError": usageStore.error != nil,
+                "repeatQuotes": model.characterQuoteRepeat, "completionEnabled": model.completionEnabled,
                 "settingsVisible": settingsWindow?.isVisible ?? false, "speedVisible": speedWindow?.isVisible ?? false, "speedRows": speedStore.rows.count, "dragEvents": dragEvents, "displayScale": model.displayScale, "at": Date().timeIntervalSince1970]
             if let data = try? JSONSerialization.data(withJSONObject: values, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: diagnosticsURL, options: .atomic) }
         }
     }
     private func drag(_ translation: CGSize) {
+        if model.music.running { return }
         if translation == .zero {
             if model.followCodex, let area = hostRect {
                 let travel = max(0, area.width - panel.placementFrame.width - 24)
@@ -462,6 +586,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = panel.place(CGRect(x: area.minX + insetX + usableX * model.x,
                                y: area.minY + insetY + usableY * model.y,
                                width: panel.placementFrame.width, height: panel.placementFrame.height), clippedTo: area)
+    }
+
+    private func musicFrame(_ normal: CGRect, area: CGRect, now: Double) -> CGRect {
+        let paused = settingsWindow?.isVisible == true || speedWindow?.isVisible == true || usageWindow?.isVisible == true || trackingMenus > 0 || model.bubble
+        return model.music.frame(normal: normal,area: area,layout: model.displayLayout,
+                                 visibleRect: model.characterVisibleRect,now: now,paused: paused)
+    }
+    private func updateMusicStage(visible: Bool) {
+        guard visible, model.music.running, model.musicLights, !model.automaticQuoteBlocked, !model.bubble, let area = hostRect else {
+            musicStage?.orderOut(nil); musicStageNeedsOrder = true; return
+        }
+        if musicStage == nil {
+            let window = NSPanel(contentRect: area,styleMask: [.borderless,.nonactivatingPanel],backing: .buffered,defer: false)
+            window.isReleasedWhenClosed = false; window.isOpaque = false; window.backgroundColor = .clear
+            window.hasShadow = false; window.hidesOnDeactivate = false; window.ignoresMouseEvents = true
+            window.isFloatingPanel = false
+            window.collectionBehavior = WindowFollowPolicy.collectionBehavior; window.animationBehavior = .none
+            window.contentView = NSHostingView(rootView: MusicStageView(music: model.music,following: model.followCodex))
+            musicStageFollowing = model.followCodex; musicStage = window; musicStageNeedsOrder = true
+        }
+        guard let stage = musicStage else { return }
+        if musicStageFollowing != model.followCodex {
+            (stage.contentView as? NSHostingView<MusicStageView>)?.rootView = MusicStageView(music: model.music,following: model.followCodex)
+            musicStageFollowing = model.followCodex
+        }
+        if stage.level != panel.level { stage.level = panel.level; musicStageNeedsOrder = true }
+        if stage.frame != area { stage.setFrame(area,display: true) }
+        if !stage.isVisible || musicStageNeedsOrder {
+            stage.order(.below,relativeTo: panel.windowNumber); musicStageNeedsOrder = false
+        }
     }
 }
 

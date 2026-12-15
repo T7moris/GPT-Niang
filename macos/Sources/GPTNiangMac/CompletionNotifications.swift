@@ -88,9 +88,9 @@ final class CompletionNotificationController {
         let script = model.resources.appendingPathComponent("Backend/runtime/completion-monitor.mjs")
         guard FileManager.default.fileExists(atPath: script.path) else { return }
         let process = Process(), stdin = Pipe(), stdout = Pipe(), token = inbox.begin(), queue = inbox
-        process.executableURL = node; process.arguments = [script.path]
+        process.executableURL = node; process.arguments = [script.path, model.dataDirectory.appendingPathComponent("completion-monitor-state.json").path]
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
-        process.environment = ProcessInfo.processInfo.environment
+        process.environment = model.backendEnvironment
         stdout.fileHandleForReading.readabilityHandler = { handle in
             let bytes = handle.availableData
             if bytes.isEmpty { handle.readabilityHandler = nil; return }; queue.append(bytes, token: token)
@@ -144,7 +144,7 @@ final class CompletionNotificationController {
                 ignoresMouse: mainPanel.ignoresMouseEvents, fullscreen: foregroundFullscreen(),
                 foregroundPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
             // Reuse the original panel at its existing frame; never save a temporary position.
-            mainPanel.ignoresMouseEvents = true; mainPanel.level = .floating; mainPanel.orderFrontRegardless()
+            mainPanel.ignoresMouseEvents = false; mainPanel.level = .floating; mainPanel.orderFrontRegardless()
             model.showCompletion(); state.show(.background, now: now, openingDelay: 0.52)
         }
     }
