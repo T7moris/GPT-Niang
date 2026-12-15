@@ -41,7 +41,29 @@ final class WidgetModel: ObservableObject {
     @Published var scale: Double
     @Published var bubbleScale: Double
     @Published var autoQuoteEnabled: Bool
-    @Published var autoQuoteIntervalSeconds: Int
+    @Published var autoQuoteIntervalSeconds: Double
+    @Published var characterQuoteRepeat = false
+    @Published var panelTheme = "system"
+    var onReturnToCodex: (() -> Void)?
+    var onUsage: (() -> Void)?
+    var onRestart: (() -> Void)?
+    var onSpeed: (() -> Void)?
+    private var configuredHome: String? {
+        let path = dataDirectory.appendingPathComponent("installation.json")
+        guard let data = try? Data(contentsOf: path),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let home = info["codexHome"] as? String, home.hasPrefix("/") else { return nil }
+        return home
+    }
+    var backendEnvironment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        if env["CODEX_HOME"]?.isEmpty != false, let home = configuredHome { env["CODEX_HOME"] = home }
+        if let root = CommandLine.arguments.firstIndex(of: "--codex-home"),
+           CommandLine.arguments.indices.contains(root + 1), CommandLine.arguments[root + 1].hasPrefix("/") {
+            env["CODEX_HOME"] = CommandLine.arguments[root + 1]
+        }
+        return env
+    }
     @Published var musicLights: Bool
     let music: MusicController
     private var musicSubscription: AnyCancellable?
@@ -72,7 +94,7 @@ final class WidgetModel: ObservableObject {
     var interactionActive = false
     var presentationVisible = false
     var automaticQuoteBlocked = false
-    private var importingCharacter = false
+    private(set) var importingCharacter = false
     private var autoQuoteSchedule = AutoQuoteSchedule()
     let dataDirectory: URL
     let resources: URL
@@ -148,7 +170,9 @@ final class WidgetModel: ObservableObject {
         scale = oldScale
         bubbleScale = CompanionLayout.preferenceScale(values["bubbleScale"] as? Double ?? oldScale)
         autoQuoteEnabled = values["autoQuoteEnabled"] as? Bool ?? false
-        autoQuoteIntervalSeconds = AutoQuoteSchedule.validInterval(values["autoQuoteIntervalSeconds"] as? Int ?? 300)
+        autoQuoteIntervalSeconds = AutoQuoteSchedule.validInterval(values["autoQuoteIntervalSeconds"] as? Double ?? 300)
+        characterQuoteRepeat = values["characterQuoteRepeat"] as? Bool ?? false
+        if let theme = values["panelTheme"] as? String, ["light", "dark"].contains(theme) { panelTheme = theme }
         musicLights = values["musicLights"] as? Bool ?? true
         selectedCharacterID = values["characterId"] as? String ?? CharacterRecord.builtin.id
         volume = min(1, max(0, values["volume"] as? Double ?? 0.9))
@@ -450,7 +474,13 @@ final class WidgetModel: ObservableObject {
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let configured = saved?["codexPath"] as? String ?? "codex"
             let codexPath = configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "codex" : configured
-            try writeJSON(["dataDir": dataDirectory.path, "nodePath": node.path, "codexPath": codexPath], to: configURL)
+            var installation = saved ?? [:]
+            installation["dataDir"] = dataDirectory.path; installation["nodePath"] = node.path
+            installation["codexPath"] = codexPath
+            if CommandLine.arguments.contains("--codex-home"), let home = backendEnvironment["CODEX_HOME"] {
+                installation["codexHome"] = home
+            }
+            try writeJSON(installation, to: configURL)
             let log = dataDirectory.appendingPathComponent("worker.log")
             // Only the last worker startup's sanitized errors are useful.
             try Data().write(to: log, options: .atomic)
@@ -460,7 +490,7 @@ final class WidgetModel: ObservableObject {
             process.arguments = [backend.appendingPathComponent("runtime/watch.mjs").path, configURL.path, String(ProcessInfo.processInfo.processIdentifier), "--inherit-stop"]
             process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice
             process.standardError = stderr
-            var env = ProcessInfo.processInfo.environment
+            var env = backendEnvironment
             env["PATH"] = [node.deletingLastPathComponent().path, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", env["PATH"] ?? ""].joined(separator: ":")
             process.environment = env
             try process.run(); worker = process
@@ -470,7 +500,8 @@ final class WidgetModel: ObservableObject {
     }
     func findNode() -> URL? {
         let env = ProcessInfo.processInfo.environment
-        let candidates = [env["GPT_NIANG_NODE"], resources.appendingPathComponent("node").path,
+        let candidates = [env["GPT_NIANG_NODE"], resources.deletingLastPathComponent().appendingPathComponent("Helpers/node").path,
+                          resources.appendingPathComponent("node").path,
                           "/opt/homebrew/opt/node@22/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node"]
             .compactMap { $0 } + (env["PATH"] ?? "").split(separator: ":").map { String($0) + "/node" }
         return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
@@ -492,18 +523,23 @@ final class WidgetModel: ObservableObject {
         try? writeJSON(["visible": visible, "at": Date().timeIntervalSince1970 * 1000,
                         "pid": ProcessInfo.processInfo.processIdentifier], to: dataDirectory.appendingPathComponent("presence.json"))
     }
-    func savePreferences() {
+    @discardableResult func savePreferences() -> Bool {
         let file = dataDirectory.appendingPathComponent("preferences.json")
         var values = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         let current: [String: Any] = ["layoutVersion": 2, "scale": scale, "volume": volume, "followCodex": followCodex, "loginRequested": loginRequested, "x": x, "y": y,
             "colorMode": colorMode.rawValue, "fullChance": fullChance, "textChance": textChance, "colorPaused": colorPaused,
+            "characterQuoteRepeat": characterQuoteRepeat, "panelTheme": panelTheme,
             "specialQuotes": specialQuotes, "bubbleTapAdvance": bubbleTapAdvance, "language": language.rawValue,
             "desktopTopmost": desktopTopmost, "soundOn": soundOn, "hideMenu": hideMenu, "taskCompletionBubble": completionEnabled,
             "bubbleScale": bubbleScale, "characterId": selectedCharacterID,
             "autoQuoteEnabled": autoQuoteEnabled, "autoQuoteIntervalSeconds": autoQuoteIntervalSeconds, "musicLights": musicLights]
         values.merge(current) { _, new in new }
         values["desktopLeft"] = desktopLeft; values["desktopBottom"] = desktopBottom
-        try? writeJSON(values, to: file)
+        do {
+            try writeJSON(values, to: file)
+            if settingsError == text("偏好设置未能保存，请检查数据目录。") { settingsError = nil }
+            return true
+        } catch { settingsError = text("偏好设置未能保存，请检查数据目录。"); return false }
     }
     func migrateDesktopPosition(area: CGRect, size: CGSize) {
         guard desktopNeedsMigration else { return }
@@ -521,7 +557,10 @@ final class WidgetModel: ObservableObject {
         if opening { requestRefreshFlag() }
     }
     func characterClick() {
-        if bubble && bubbleTapAdvance { clickBubble() } else { showQuota() }
+        if bubble && characterQuoteRepeat { showQuote() }
+        else if bubble && bubbleTapAdvance && !isCompletionMessage { clickBubble() }
+        else if bubble && bubbleTapAdvance { hideBubble() }
+        else { showQuota() }
     }
     private func requestRefreshFlag() {
         try? Data(UUID().uuidString.utf8).write(to: dataDirectory.appendingPathComponent("refresh.flag"), options: .atomic)
@@ -529,7 +568,7 @@ final class WidgetModel: ObservableObject {
     func showQuote() {
         onManualBubble?(); isCompletionMessage = false
         let opening = !bubble
-        loadQuotes()
+        if !hasPendingQuoteEdits { loadQuotes() }
         message = QuoteFile.choose(quotes, excluding: lastQuote) ?? "我在這裡，慢慢來就好。"
         lastQuote = message; bubble = true
         updateAppearance()
@@ -559,6 +598,11 @@ final class WidgetModel: ObservableObject {
         }
     }
     func clickBubble() {
+        if bubble && isCompletionMessage {
+            hideBubble()
+            onReturnToCodex?()
+            return
+        }
         onManualBubble?(); isCompletionMessage = false
         if message == nil { showQuote() } else { quoteGeneration += 1; bubble = false; updateAppearance() }
     }
@@ -571,6 +615,7 @@ final class WidgetModel: ObservableObject {
         } else { quotes = builtin }
         quoteText = QuoteFile.editorText(quotes)
     }
+    var hasPendingQuoteEdits: Bool { quoteText != QuoteFile.editorText(quotes) }
     func saveQuotes() {
         let rows = QuoteFile.editorQuotes(quoteText)
         guard !rows.isEmpty, rows.allSatisfy(\.valid) else { settingsError = text("每行一則語錄，每則最多 200 字，至少保留一則。"); return }
@@ -578,7 +623,7 @@ final class WidgetModel: ObservableObject {
             try backupQuotes()
             try writeJSON(["version": 1, "quotes": rows.map { ["text": $0.text, "weight": $0.weight] as [String: Any] }],
                           to: dataDirectory.appendingPathComponent("quotes.json"))
-            quotes = rows; settingsError = nil
+            quotes = rows; quoteText = QuoteFile.editorText(rows); settingsError = nil
         } catch { settingsError = error.localizedDescription }
     }
     private func backupQuotes() throws {

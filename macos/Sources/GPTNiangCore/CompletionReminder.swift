@@ -12,7 +12,7 @@ public struct CompletionReminderState {
     }
     public mutating func show(_ target: Surface, now: TimeInterval, openingDelay: TimeInterval = 0) {
         guard surface == nil, pending else { return }
-        surface = target; deadline = now + openingDelay + 5
+        surface = target; deadline = now + (target == .background ? 7 : openingDelay + 5)
     }
     public mutating func pause() { surface = nil; deadline = 0 }
     public mutating func dismiss(now: TimeInterval) {

@@ -7,15 +7,24 @@ public struct AutoQuoteSchedule {
     private var lastTick: Double?
     private var nextQuote: Double?
     private var previousEnabled = false
-    private var previousInterval = 300
+    private var previousInterval = 300.0
 
     public init() {}
 
-    public static func validInterval(_ value: Int) -> Int {
-        intervals.contains(value) ? value : 300
+    public static func parse(_ text: String, multiplier: Int) -> Double? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard [1, 60, 3600].contains(multiplier),
+              raw.range(of: #"^[0-9]+(?:\.[0-9]+)?$"#, options: .regularExpression) != nil,
+              let number = Double(raw) else { return nil }
+        let seconds = (number * Double(multiplier) * 1000).rounded() / 1000
+        return (10...86400).contains(seconds) ? seconds : nil
     }
 
-    public mutating func poll(now: Double, enabled: Bool, interval: Int, eligible: Bool) -> Bool {
+    public static func validInterval(_ value: Double) -> Double {
+        value.isFinite && (10...86400).contains(value) ? value : 300
+    }
+
+    public mutating func poll(now: Double, enabled: Bool, interval: Double, eligible: Bool) -> Bool {
         let interval = Self.validInterval(interval)
         let gap = lastTick.map { now - $0 }
         let reset = enabled != previousEnabled || interval != previousInterval ||

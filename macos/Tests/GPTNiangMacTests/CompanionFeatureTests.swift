@@ -26,12 +26,36 @@ enum CompanionFeatureChecks {
         expect(model.scale == 0.8 && model.bubbleScale == 0.8, "legacy size migrates to both scales")
         expect(!model.autoQuoteEnabled && model.autoQuoteIntervalSeconds == 300, "automatic quotes opt in")
         model.scale = 1.4; model.bubbleScale = 0.6; model.autoQuoteEnabled = true; model.autoQuoteIntervalSeconds = 900
+        model.characterQuoteRepeat = true; model.panelTheme = "dark"
         model.completionEnabled = true
         model.savePreferences()
         let restored = WidgetModel(dataDirectory: data, resources: assets)
         expect(restored.scale == 1.4 && restored.bubbleScale == 0.6, "independent sizes persist")
         expect(restored.autoQuoteEnabled && restored.autoQuoteIntervalSeconds == 900, "automatic quote preferences persist")
         expect(restored.completionEnabled, "completion reminder preference survives feature saves")
+        expect(restored.characterQuoteRepeat && restored.panelTheme == "dark", "click and appearance settings persist")
+        var jumps = 0
+        restored.onReturnToCodex = { jumps += 1 }
+        restored.characterClick()
+        expect(restored.bubble && restored.message == nil, "repeat starts at quota")
+        restored.characterClick(); restored.characterClick()
+        expect(restored.bubble && restored.message == "测试语录", "repeat keeps advancing quotes")
+        restored.clickBubble()
+        expect(!restored.bubble && jumps == 0, "ordinary quote closes without activating Codex")
+        restored.showCompletion(); restored.clickBubble()
+        expect(!restored.bubble && jumps == 1, "only completion bubble returns to Codex")
+        restored.autoQuoteIntervalSeconds = 10.25; restored.savePreferences()
+        expect(WidgetModel(dataDirectory: data, resources: assets).autoQuoteIntervalSeconds == 10.25, "fractional seconds persist")
+        restored.quoteText = "draft"
+        restored.showQuote()
+        expect(restored.hasPendingQuoteEdits && restored.quoteText == "draft", "click never discards unsaved quotes")
+        restored.loadQuotes()
+        expect(!restored.hasPendingQuoteEdits, "discard unblocks restart")
+        var notice = CompletionReminderState()
+        notice.receive(endedAt: 9); notice.show(.background, now: 10, openingDelay: 0.52)
+        expect(notice.deadline == 17, "background reminders have a seven second deadline")
+        notice.pause(); notice.show(.foreground, now: 10, openingDelay: 0.52)
+        expect(abs(notice.deadline - 15.52) < 0.0001, "foreground keeps five seconds after opening")
         let values = try JSONSerialization.jsonObject(with: Data(contentsOf: prefs)) as! [String: Any]
         expect(values["futureSetting"] as? String == "keep" && restored.x == 0.2 && restored.followCodex, "existing preferences preserved")
 
@@ -54,15 +78,21 @@ enum CompanionFeatureChecks {
         }
         expect(CompanionLayout.preferenceScale(.nan) == 1 && CompanionLayout.preferenceScale(99) == 2.5, "invalid scale preferences bounded")
 
+        expect(AutoQuoteSchedule.parse("1.5", multiplier: 60) == 90, "decimal minutes")
+        expect(AutoQuoteSchedule.parse("0.5", multiplier: 3600) == 1800, "decimal hours")
+        expect(AutoQuoteSchedule.parse("10", multiplier: 1) == 10 && AutoQuoteSchedule.parse("24", multiplier: 3600) == 86400, "inclusive range")
+        for invalid in ["9.9", "-1", "24h", "nan", "", "1e2", "86401"] {
+            expect(AutoQuoteSchedule.parse(invalid, multiplier: 1) == nil, "reject invalid intervals")
+        }
         // A fake monotonic clock tests long intervals without waiting 15 minutes.
         for interval in AutoQuoteSchedule.intervals {
             var schedule = AutoQuoteSchedule()
             var events: [Int] = []
             for tick in 0...interval*2 {
-                if schedule.poll(now: Double(tick), enabled: true, interval: interval, eligible: true) { events.append(tick) }
+                if schedule.poll(now: Double(tick), enabled: true, interval: Double(interval), eligible: true) { events.append(tick) }
             }
             expect(events == [interval, interval*2], "exact interval \(interval)")
-            expect(!schedule.poll(now: Double(interval*2), enabled: true, interval: interval, eligible: true), "no duplicate quote in same tick")
+            expect(!schedule.poll(now: Double(interval*2), enabled: true, interval: Double(interval), eligible: true), "no duplicate quote in same tick")
         }
         var schedule = AutoQuoteSchedule()
         for tick in 0..<60 { _ = schedule.poll(now: Double(tick), enabled: true, interval: 60, eligible: true) }
@@ -75,7 +105,7 @@ enum CompanionFeatureChecks {
         expect(!schedule.poll(now: 999, enabled: true, interval: 60, eligible: true), "clock rollback resets")
         expect(!schedule.poll(now: 1000, enabled: false, interval: 60, eligible: true), "disabled cancels")
         expect(!schedule.poll(now: 1001, enabled: true, interval: 900, eligible: true), "changed settings reset interval")
-        expect(AutoQuoteSchedule.validInterval(12) == 300, "invalid interval falls back to five minutes")
+        expect(AutoQuoteSchedule.validInterval(9) == 300, "invalid interval falls back to five minutes")
 
         // Gallery copies files, keeps alpha/aspect, validates images, and survives restart.
         let source = root.appendingPathComponent("portrait.png")

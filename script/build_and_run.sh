@@ -27,10 +27,18 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDL
 cp "$BIN_DIR/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp -R "$BIN_DIR/GPTNiangMac_GPTNiangCore.bundle" "$APP_BUNDLE/Contents/Resources/"
 cp "$BIN_DIR/GPTNiangUpdater" "$APP_BUNDLE/Contents/Helpers/GPTNiangUpdater"
-for runtime in "$ROOT_DIR/gpt-niang-usage/runtime/"*.mjs; do
-  if [ "$(basename "$runtime")" != update.mjs ]; then cp "$runtime" "$APP_BUNDLE/Contents/Resources/Backend/runtime/"; fi
-done
-cp "$ROOT_DIR/gpt-niang-usage/.codex-plugin/plugin.json" "$APP_BUNDLE/Contents/Resources/Backend/.codex-plugin/"
+bash "$ROOT_DIR/script/prepare_macos_backend.sh" "$APP_BUNDLE/Contents/Resources/Backend"
+BUNDLE_VERSION="$VERSION"
+if [[ -n "${GPT_NIANG_NODE_CACHE:-}" ]]; then
+  [[ "$(uname -m)" = arm64 && "${GPT_NIANG_BUILD_UNIVERSAL:-0}" != 1 ]] || { echo 'This bundled runtime is arm64 only'; exit 1; }
+  bash "$ROOT_DIR/script/prepare_macos_node.sh" "$GPT_NIANG_NODE_CACHE"
+  cp "$GPT_NIANG_NODE_CACHE/bin/node" "$APP_BUNDLE/Contents/Helpers/node"
+  cp "$GPT_NIANG_NODE_CACHE/LICENSE" "$APP_BUNDLE/Contents/Resources/Node-LICENSE.txt"
+fi
+if [[ "${GPT_NIANG_PARITY_BUILD:-0}" = 1 ]]; then
+  VERSION="1.4.0-local.6"
+  BUNDLE_VERSION="1.4.0.6"
+fi
 cp "$ROOT_DIR/gpt-niang-usage/assets/gpt-dragon-niang-bust.png" "$ROOT_DIR/gpt-niang-usage/assets/press.wav" "$ROOT_DIR/gpt-niang-usage/assets/release.wav" "$ROOT_DIR/gpt-niang-usage/assets/quotes.json" "$APP_BUNDLE/Contents/Resources/"
 cp "$ROOT_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
 cp "$ROOT_DIR/gpt-niang-usage/assets/quotes-LICENSE.txt" "$APP_BUNDLE/Contents/Resources/quotes-LICENSE.txt"
@@ -45,7 +53,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <key>CFBundleDisplayName</key><string>GPT 娘</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
-<key>CFBundleVersion</key><string>$VERSION</string>
+<key>CFBundleVersion</key><string>$BUNDLE_VERSION</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>

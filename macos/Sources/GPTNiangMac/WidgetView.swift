@@ -53,11 +53,14 @@ struct WidgetView: View {
             Button(model.text("查看額度")) { model.toggleQuota() }
             Button(model.text("刷新額度")) { model.refresh() }
             Button(model.text("來一句語錄")) { model.showQuote() }
+            Button(model.text("用量与记账…")) { model.onUsage?() }
+            Button(model.text("聊天速度…")) { model.onSpeed?() }
             Toggle(model.text("音乐律动"), isOn: Binding(get: { model.music.enabled },set: { model.music.setEnabled($0) }))
             Divider()
             Toggle(model.text("回答结束提醒"), isOn: Binding(get: { model.completionEnabled }, set: { model.completionEnabled = $0; model.savePreferences() }))
             WidgetAudioMenu(audio: model.audio)
             Button(model.text("設定…"), action: onSettings)
+            Button(model.text("重启 GPT 娘")) { model.onRestart?() }
             Button(model.text("退出 GPT 娘")) { NSApp.terminate(nil) }
         }
     }
