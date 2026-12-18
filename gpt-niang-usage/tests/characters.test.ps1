@@ -165,7 +165,7 @@ try{
   $tokens=$null;$parseErrors=$null
   $widgetAst=[Management.Automation.Language.Parser]::ParseInput($widgetSource,[ref]$tokens,[ref]$parseErrors)
   if($parseErrors.Count){throw ($parseErrors|Out-String)}
-  foreach($name in @('Write-WidgetJson','Save-Settings','Set-WidgetCharacter','Test-GirlAlpha')){
+  foreach($name in @('Write-WidgetJson','Save-Settings','Test-QuotaEmpty','Update-QuotaPortrait','Set-WidgetCharacter','Test-GirlAlpha')){
     $definition=$widgetAst.Find({param($node)$node-is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name-eq $name},$true)
     if(!$definition){throw ('Missing widget integration: '+$name)}
     . ([ScriptBlock]::Create($definition.Extent.Text))
@@ -182,7 +182,30 @@ try{
   $mask=[Windows.Media.ImageBrush]::new($script:bitmap)
   $halo=[Windows.Shapes.Rectangle]::new();$tint=[Windows.Shapes.Rectangle]::new();$halo.OpacityMask=$mask;$tint.OpacityMask=$mask
   $script:widgetColors=@{halo=$halo;tint=$tint}
+  Copy-Item (Join-Path $sourceAppDir 'assets\quota-empty.png') $fixtureAssets
+  $script:status=@{ok=$true;queryOk=$true;windows=@(@{remaining=45},@{remaining=0;resetsAt=200})}
+  $normalPixels=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($script:alphaPixels))
+  Update-QuotaPortrait 100
+  Assert-Equal $script:quotaPortrait $true 'Exhaustion in either window activates the portrait'
+  Assert-Equal ($normalPixels -ne [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($script:alphaPixels))) $true 'Hit map changes with the portrait'
+  Assert-Equal $mask.ImageSource $girl.Source 'Tint follows the empty portrait'
+  $emptyImage=$girl.Source
+  Update-QuotaPortrait 101
+  Assert-Equal $girl.Source $emptyImage 'Unchanged quota reuses the decoded image'
+  Update-QuotaPortrait 200
+  Assert-Equal ([Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($script:alphaPixels))) $normalPixels 'Reset restores normal pixels'
+  Assert-Equal ([IO.File]::Exists($settingsFile)) $false 'Automatic switches never persist settings'
+  $script:status.queryOk=$false
+  Assert-Equal (Test-QuotaEmpty $script:status 100) $false 'Failed refresh cannot trigger exhaustion'
+  $script:status.queryOk=$true
+  $script:status.windows=@(@{remaining=0;amountRemaining=0.1})
+  Assert-Equal (Test-QuotaEmpty $script:status 100) $false 'Rounded zero with credits left'
+  $script:status.windows=@(@{remaining=0})
+  Update-QuotaPortrait 201
   $switched=Set-WidgetCharacter 'test-alternative'
+  Update-QuotaPortrait 202
+  Assert-Equal $script:quotaPortrait $false 'Alternate character stays selected during exhaustion'
+  $script:status=$null
   Assert-Equal $switched.id 'test-alternative' 'Switcher returns the applied character'
   Assert-Equal $script:bitmap.PixelWidth 2 'Switch replaces the character pixels'
   Assert-Equal $script:alphaStride 8 'Switch replaces alpha stride for the new dimensions'

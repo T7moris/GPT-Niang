@@ -1,5 +1,8 @@
 GPT-Niang 角色与图片素材使用声明 / GPT-Niang character and image asset notice
 
+quota-empty.png 由 ImageGen 基于 gpt-dragon-niang-bust.png 调整表情与姿势，适用下列相同使用范围。
+The same terms apply to quota-empty.png, an ImageGen variation of gpt-dragon-niang-bust.png.
+
 适用范围
 本声明适用于 gpt-dragon-niang-bust.png，以及由该图制作的角色图标、
 应用图标和图片副本。该素材不适用项目代码的 MIT License。

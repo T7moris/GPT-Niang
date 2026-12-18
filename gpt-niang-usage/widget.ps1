@@ -163,11 +163,45 @@ function Write-WidgetJson($file,$value){
   if([IO.File]::Exists($file)){[IO.File]::Replace($temp,$file,($file+'.bak'),$true)}else{[IO.File]::Move($temp,$file)}
 }
 function Save-Settings {Write-WidgetJson $settingsFile @{layoutVersion=2;right=$script:offsetRight;left=$script:offsetLeft;bottom=$script:offsetBottom;anchor=$script:anchor;side=$script:side;scale=$script:scale;bubbleScale=$script:bubbleScale;collapsed=$script:collapsed;soundOn=$script:soundOn;soundVolume=$script:soundVolume;bubbleTapAdvance=$script:bubbleTapAdvance;hideMenu=$script:hideMenu;colorMode=$script:colorMode;colorChance=$script:colorChance;colorTextChance=$script:colorTextChance;colorPaused=$script:colorPaused;followHost=$script:followHost;desktopTopmost=$script:desktopTopmost;desktopLeft=$script:desktopLeft;desktopTop=$script:desktopTop;characterId=$script:characterId;autoQuoteEnabled=$script:autoQuoteEnabled;autoQuoteIntervalSeconds=$script:autoQuoteIntervalSeconds;taskCompletionBubble=$script:completionNotificationsEnabled}}
-function Set-WidgetCharacter([string]$Id,[switch]$NoSave) {
-  if($script:widgetMusic -and $script:widgetMusic.Enabled){Stop-WidgetMusic}
+function Test-QuotaEmpty($Status,[long]$Now) {
+  if(!$Status.ok -or !$Status.queryOk){return $false}
+  foreach($q in $Status.windows){
+    if($null -eq $q -or $null -eq $q.remaining -or $q.remaining -is [bool]){continue}
+    # A rounded 0% can still have a positive individual balance.
+    if([string]$q.remaining -notmatch '^0([.]0+)?$'){continue}
+    if($q.resetsAt -and [double]$q.resetsAt -le $Now){continue}
+    if($null -ne $q.amountRemaining -and [double]$q.amountRemaining -gt 0){continue}
+    return $true
+  }
+  return $false
+}
+function Update-QuotaPortrait([long]$Now) {
+  try {
+    if($script:characterId -ne 'gpt-dragon'){return}
+    $empty=Test-QuotaEmpty $script:status $Now
+    if($empty -eq [bool]$script:quotaPortrait){return}
+    if($empty -and $script:portraitRetry -gt $Now){return}
+    $null=Set-WidgetCharacter $script:characterId -NoSave -QuotaOnly -EmptyPose:$empty
+    $script:portraitRetry=0
+  } catch {
+    $script:portraitRetry=$Now+15
+    Write-Warning ('Quota portrait: '+$_.Exception.Message)
+  }
+}
+function Set-WidgetCharacter([string]$Id,[switch]$NoSave,[switch]$QuotaOnly,[bool]$EmptyPose=$false) {
+  if(!$QuotaOnly -and $script:widgetMusic -and $script:widgetMusic.Enabled){Stop-WidgetMusic}
   $character=Get-WidgetCharacter $script:appDir $script:dataDir $Id
   # Decode and build the click-through map before replacing the current pose.
-  $image=Read-WidgetCharacterImage $character.path
+  if(!$QuotaOnly){
+    $EmptyPose=$character.id -eq 'gpt-dragon' -and (Test-QuotaEmpty $script:status ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()))
+  }
+  $portraitPath=if($EmptyPose){Join-Path $script:appDir 'assets\quota-empty.png'}else{$character.path}
+  try{$image=Read-WidgetCharacterImage $portraitPath}
+  catch{
+    if(!$EmptyPose -or $QuotaOnly){throw}
+    $EmptyPose=$false
+    $image=Read-WidgetCharacterImage $character.path
+  }
   $alpha=[Windows.Media.Imaging.FormatConvertedBitmap]::new($image,[Windows.Media.PixelFormats]::Bgra32,$null,0)
   $alpha.Freeze();$stride=$image.PixelWidth*4;$pixels=New-Object byte[] ($stride*$image.PixelHeight)
   $alpha.CopyPixels($pixels,$stride,0)
@@ -181,6 +215,7 @@ function Set-WidgetCharacter([string]$Id,[switch]$NoSave) {
       }
     }
     if(!$NoSave){Save-Settings}
+    $script:quotaPortrait=$EmptyPose
   }catch{
     $script:bitmap=$previous.bitmap;$script:alphaBitmap=$previous.alpha;$script:alphaStride=$previous.stride;$script:alphaPixels=$previous.pixels
     $script:characterId=$previous.id;$script:activeCharacter=$previous.character;$script:ui.Girl.Source=$previous.bitmap
@@ -699,6 +734,7 @@ function Update-Quota {
     elseif($stamp-ne $script:statusStamp){$script:status=Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json;$script:statusStamp=$stamp}
   }catch{$script:status=$null;$script:statusStamp=0}
   $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  Update-QuotaPortrait $now
   foreach($row in (Get-QuotaRows)){
     $prefix=$row.prefix;$q=$row.window
     $script:ui[$prefix+'Label'].Text=$row.label
