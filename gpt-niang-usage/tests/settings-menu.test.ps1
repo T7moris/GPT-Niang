@@ -19,7 +19,7 @@ function Restart-SceneTtl {}
 $widgetSource=[IO.File]::ReadAllText((Join-Path $appDir 'widget.ps1'),[Text.Encoding]::UTF8)
 $tokens=$null;$errors=$null
 $widgetAst=[Management.Automation.Language.Parser]::ParseInput($widgetSource,[ref]$tokens,[ref]$errors)
-foreach($name in @('Set-AnimatedValue','Set-BubbleState')){
+foreach($name in @('Set-AnimatedValue','Set-BubbleState','Get-WidgetPatCount','Click-Character')){
   $definition=$widgetAst.Find({param($n)$n-is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name-eq $name},$true)
   . ([ScriptBlock]::Create($definition.Extent.Text))
 }
@@ -42,7 +42,28 @@ $script:colorMode='mixed';$script:colorChance=0.5;$script:colorTextChance=3;$scr
 try{
   $script:galleryOpenCount=0
   function Open-WidgetCharacterGallery {$script:galleryOpenCount++}
+  $script:patCount=Get-WidgetPatCount @{}
   Initialize-WidgetSettingsMenu
+  Assert-Equal $script:settingsMenuUi.PatCount.Text '累计摸头 0 次' 'Old settings start at zero'
+  foreach($bad in @(-1,1.5,'oops',$true)){
+    Assert-Equal (Get-WidgetPatCount @{patCount=$bad}) 0 'Ignore invalid counts'
+  }
+  & {
+    foreach($name in @('Write-WidgetJson','Save-Settings')){
+      $def=$widgetAst.Find({param($n)$n-is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name-eq $name},$true)
+      . ([ScriptBlock]::Create($def.Extent.Text))
+    }
+    $settingsFile=Join-Path $script:dataDir 'settings.json'
+    $script:collapsed=$false
+    Click-Character
+    Click-Character
+    Save-Settings
+    $script:collapsed=$true
+    $script:patCount=Get-WidgetPatCount (Get-Content -LiteralPath $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json)
+  }
+  Update-WidgetSettingsMenu
+  Update-WidgetSettingsMenu
+  Assert-Equal $script:settingsMenuUi.PatCount.Text '累计摸头 2 次' 'Clicks persist and menu refresh does not count'
   Assert-Equal $script:settingsMenuUi.AudioBuiltin.IsCheckable $true 'Builtin audio is a radio choice'
   Assert-Equal $script:settingsMenuUi.AudioCustom.IsCheckable $true 'Custom audio is a radio choice'
   $audioHandler=${function:Invoke-WidgetAudioAction};$script:audioCommands=@()
